@@ -1,10 +1,11 @@
-// Longer burnout smoke: finds the game's own burnout smoke in memory and changes how long it stays and how much of it
-// there is.
+// Longer burnout smoke: finds the game's own burnout smoke and wheel dust in memory and changes how long they stay and
+// how much of them there is.
 //
 // The game keeps every effect as a record: a name and a list of parts. Each part points to an emitter, which says how
 // many puffs come out, how long each one lives and how big it is. The game reads those numbers again every frame, so
-// changing them changes the smoke right away. This multiplies them for the effects named wheel_burnout..., and can put
-// the game's own numbers back at any time.
+// changing them changes the smoke right away. This multiplies them for the effects named wheel_burnout... and for the
+// dust in wheel_disp... (rolling), wheel_displod... (far away) and wheel_fric... (spinning and sliding), and can put the
+// game's own numbers back at any time.
 //
 // All places are those of one build of the game (1.0.2.1). Every pointer, type and number is checked before anything is
 // changed, and a number is only ever replaced if it is still exactly the one that was read. No game code is changed.
@@ -104,6 +105,16 @@ inline Vec4 scaled(size_t setting, Vec4 v, const Factors& f) noexcept {
 
 inline bool startsWith(const std::string& s, const char* with) { return s.rfind(with, 0) == 0; }
 
+// What an effect is for. Roads, water and wet ground are none of these: they have their own effects.
+enum class Kind { other, burnout, dust };
+inline Kind kindOf(const std::string& effect) {
+    if (startsWith(effect, "wheel_burnout")) return Kind::burnout;
+    if (!startsWith(effect, "wheel_disp_") && !startsWith(effect, "wheel_displod_") && !startsWith(effect, "wheel_fric_")) return Kind::other;
+    for (const char* not_ : {"generic", "wet", "_uw", "liquid"})
+        if (effect.find(not_) != std::string::npos) return Kind::other;
+    return Kind::dust;
+}
+
 // Parts of a burnout that aren't smoke stay as they are.
 inline bool isSmoke(const std::string& emitter, const std::string& particle) {
     for (const char* other : {"spark", "debris", "chunk", "rubber", "bits", "ember", "flame", "fire", "flash", "light",
@@ -111,6 +122,9 @@ inline bool isSmoke(const std::string& emitter, const std::string& particle) {
         if (emitter.find(other) != std::string::npos || particle.find(other) != std::string::npos) return false;
     return true;
 }
+
+// Of what the wheels throw up, only the dust: not the stones, the grass or the grains of sand.
+inline bool isDust(const std::string& particle) { return particle.find("dust") != std::string::npos; }
 
 // A name of small letters, digits and underscores; empty if it isn't one.
 inline std::string nameAt(Addr where) {
@@ -178,9 +192,13 @@ public:
 
     void setGame(Addr base) noexcept { game_ = base; }
     size_t effects() const noexcept { return effects_.size(); }
+    size_t effects(Kind kind) const noexcept {
+        return static_cast<size_t>(std::count_if(effects_.begin(), effects_.end(), [&](const Effect& e) { return e.kind == kind; }));
+    }
+    size_t numbers() const noexcept { size_t n = 0; for (const auto& e : effects_) n += e.changes.size(); return n; }
     size_t seen() const noexcept { return seen_; }
 
-    // Looks for the burnout effects. `wide`: everywhere, not just where the game usually keeps them. `all`: also in
+    // Looks for the burnout and dust effects. `wide`: everywhere, not just where the game usually keeps them. `all`: also in
     // memory looked at before. Returns how many new ones it found.
     size_t find(bool wide, bool all) {
         if (!game_ || !buffer_) return 0;
@@ -212,12 +230,13 @@ public:
     }
 
     // Uses other factors from now on, also for the effects that are found already.
-    void use(const Factors& f) {
-        if (f == factors_) return;
+    void use(const Factors& burnout, const Factors& dust = {}) {
+        if (burnout == burnout_ && dust == dust_) return;
         restore();
-        factors_ = f;
+        burnout_ = burnout;
+        dust_ = dust;
         for (auto& e : effects_)
-            if (isThere(e)) change(e, true);
+            if (isThere(e)) change(e, false);
     }
 
     struct Kept { size_t changed = 0, again = 0, others = 0, gone = 0; };
@@ -275,6 +294,7 @@ private:
         Addr name, parts;     // to know it again
         std::string is;
         std::vector<Change> changes;
+        Kind kind = Kind::other;
     };
 
     static constexpr size_t kChunk = 0x400000;
@@ -284,8 +304,10 @@ private:
     Addr game_ = 0;
     unsigned char* buffer_ = nullptr;
     const char* why_ = "";
+    bool nothing_ = false; // the effect looked at last has no part this changes
     size_t seen_ = 0; // effects of any kind: says whether the game has loaded them
-    Factors factors_;
+    Factors burnout_, dust_;
+    Factors factors_; // of the effect being changed right now
     std::vector<Effect> effects_;
     std::unordered_set<Addr> changed_; // two effects can share an emitter: never change a number twice
     std::unordered_map<Addr, size_t> regions_;
@@ -316,12 +338,13 @@ private:
 
     size_t look(Addr where) {
         uint32_t version = 0;
-        Effect e{where, 0, 0, {}, {}};
+        Effect e{where, 0, 0, {}, {}, Kind::other};
         if (!mem::get(where + at::kEffectVersion, version) || version != at::kEffectVersionIs
             || !mem::get(where + at::kEffectName, e.name) || !mem::get(where + at::kEffectParts, e.parts)) return 0;
         ++seen_;
         e.is = nameAt(e.name);
-        if (!startsWith(e.is, "wheel_burnout")) return 0;
+        e.kind = kindOf(e.is);
+        if (e.kind == Kind::other) return 0;
         for (const auto& known : effects_) if (known.at == where) return 0;
         if (!change(e, true)) {
             // Not finished loading, or not the way it should be: look again later.
@@ -330,6 +353,7 @@ private:
             return 0;
         }
         refused_.erase(where);
+        if (nothing_) return 0; // wheels throw up a lot that has no dust in it, like mud and grass
         effects_.push_back(std::move(e));
         return 1;
     }
@@ -341,10 +365,23 @@ private:
         if (!mem::get(e.at + at::kEffectPartCount, count) || count == 0 || count > 64) return false;
         std::vector<Addr> parts(count);
         if (!mem::read(e.parts, parts.data(), count * sizeof(Addr))) return false;
+        factors_ = e.kind == Kind::dust ? dust_ : burnout_;
 
         std::vector<Change> plan;
         std::vector<std::string> lines;
         std::unordered_set<Addr> planned;
+        const auto wanted = [&](const std::string& en, const std::string& pn) { return e.kind == Kind::dust ? isDust(pn) : isSmoke(en, pn); };
+        // Grains of sand can come out of the same emitter as the dust. What such an emitter says for both stays.
+        std::unordered_set<Addr> others;
+        nothing_ = true;
+        for (const Addr part : parts) {
+            Addr emitterName = 0, particleName = 0, emitter = 0;
+            if (!mem::get(part + at::kPartEmitterName, emitterName) || !mem::get(part + at::kPartParticleName, particleName)
+                || !mem::get(part + at::kPartEmitter, emitter)) return false;
+            if (wanted(nameAt(emitterName), nameAt(particleName))) nothing_ = false;
+            else others.insert(emitter);
+        }
+        if (nothing_) return true;
         for (const Addr part : parts) {
             Addr type = 0, emitterName = 0, particleName = 0, emitter = 0, changing = 0;
             if (!mem::get(part, type) || type != game_ + at::kPart || !mem::get(part + at::kPartEmitterName, emitterName)
@@ -352,14 +389,15 @@ private:
                 || !mem::get(part + at::kPartChanging, changing)) return false;
             if (!isEmitter(emitter)) { why_ = "one of its emitters isn't ready or isn't one this knows"; return false; }
             const std::string en = nameAt(emitterName), pn = nameAt(particleName);
-            if (!isSmoke(en, pn)) {
-                lines.push_back("  " + en + " / " + pn + ": left alone, not smoke");
+            if (!wanted(en, pn)) {
+                lines.push_back("  " + en + " / " + pn + ": left alone, not " + (e.kind == Kind::dust ? "dust" : "smoke"));
                 continue;
             }
             std::string line = "  " + en + " / " + pn + ":";
             for (const auto& s : kSettings) {
                 const Addr setting = emitter + at::kEmitterSettings + s.index * at::kSettingSize;
-                line += setting_(setting, s, plan, planned);
+                if (others.count(emitter)) line += std::string(" [") + s.name + " shared]";
+                else line += setting_(setting, s, plan, planned);
                 if (changing) line += extras(changing, s, plan, planned);
             }
             lines.push_back(line);

@@ -45,35 +45,45 @@ bool readAll(const std::wstring& path, std::string& out) {
     return true;
 }
 
-void writeNew(const std::wstring& path, const char* text) {
-    const HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+// A new file, or more at the end of the one that is there. Never changes what is in it.
+void add(const std::wstring& path, const std::string& text, bool isNew) {
+    const HANDLE f = CreateFileW(path.c_str(), isNew ? GENERIC_WRITE : FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, isNew ? CREATE_NEW : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD done = 0;
-    WriteFile(f, text, static_cast<DWORD>(std::strlen(text)), &done, nullptr);
+    WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &done, nullptr);
     CloseHandle(f);
 }
 
 std::string say(const smoke::Settings& s) {
-    char out[96];
-    if (!s.on) return "Settings: off, the game's own smoke";
-    std::snprintf(out, sizeof(out), "Settings: %g times longer, %g times thicker", s.longer, s.thicker);
-    return out;
+    const auto one = [](const char* what, bool on, float longer, float thicker) {
+        char out[96];
+        if (!on) return std::string(what) + " like the game";
+        std::snprintf(out, sizeof(out), "%s %g times longer, %g times thicker", what, longer, thicker);
+        return std::string(out);
+    };
+    return "Settings: " + one("smoke", s.on, s.longer, s.thicker) + "; " + one("dust", s.dustOn, s.dustLonger, s.dustThicker);
 }
 
 DWORD WINAPI run(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     LogFile log(nextToMe(L".log"));
-    log.line("Longer burnout smoke 1.0 by Agnaren");
+    log.line("Longer burnout smoke 1.1 by Agnaren");
 
     const std::wstring file = nextToMe(L".ini");
     std::string text, before;
-    if (!readAll(file, text)) { writeNew(file, smoke::kSettingsText); text = smoke::kSettingsText; }
-    before = text;
+    if (!readAll(file, text)) { text = smoke::settingsText(); add(file, text, true); }
     smoke::Settings settings = smoke::parse(text);
+    if (!settings.dustThere) {
+        // From version 1.0: it keeps its numbers and gets the lines for the dust.
+        const std::string more = (text.empty() || text.back() == '\n' ? "" : "\r\n") + std::string(smoke::kDustText);
+        add(file, more, false);
+        text += more;
+    }
+    before = text;
     log.line(say(settings));
 
     smoke::Smoke work([&](const std::string& l) { log.line(l); });
-    work.use(settings.factors());
+    work.use(settings.factors(), settings.dust());
 
     // The game first: it is in memory long before its effects are.
     smoke::Addr game = 0;
@@ -90,7 +100,7 @@ DWORD WINAPI run(void*) {
     for (;;) {
         const ULONGLONG now = GetTickCount64();
         if (now >= nextLook) {
-            // Until the burnout smoke is found: every few seconds, and after a while in more places. Then a few more
+            // Until the first effect is found: every few seconds, and after a while in more places. Then a few more
             // times, because the game may still be loading the rest of it. Then once a minute in memory that is new,
             // and every ten minutes in all of it. If the game takes its effects away, from the start.
             const bool all = lost || again > 0 || looks % 10 == 0;
@@ -99,16 +109,16 @@ DWORD WINAPI run(void*) {
             const ULONGLONG took = GetTickCount64() - now;
             ++looks;
             if (added || looks == 1 || wide)
-                log.line("Looked at " + std::to_string(work.seen()) + " effects in " + std::to_string(took) + " ms: " + std::to_string(work.effects()) + " burnout effects");
+                log.line("Looked at " + std::to_string(work.seen()) + " effects in " + std::to_string(took) + " ms: " + std::to_string(work.effects(smoke::Kind::burnout)) + " for burnouts, " + std::to_string(work.effects(smoke::Kind::dust)) + " for dust, " + std::to_string(work.numbers()) + " numbers changed");
             if (added) again = 3;
             else if (again > 0) --again;
             if (work.effects()) { lost = false; quiet = 0; }
-            else if (++quiet == 12) log.line("No burnout effect yet, still looking");
+            else if (++quiet == 12) log.line("No burnout or dust effect yet, still looking");
             nextLook = GetTickCount64() + (work.effects() ? (again > 0 ? 10000 : 60000) : quiet < 60 ? 5000 : 30000);
         }
 
         const auto kept = work.keep();
-        if (kept.gone) { log.line("The game took " + std::to_string(kept.gone) + " burnout effects out of memory, looking again"); lost = true; nextLook = 0; }
+        if (kept.gone) { log.line("The game took " + std::to_string(kept.gone) + " effects out of memory, looking again"); lost = true; nextLook = 0; }
         if (kept.again) log.line(std::to_string(kept.again) + " numbers were back to the game's own, changed again");
         if (kept.others && !othersSaid) { othersSaid = true; log.line(std::to_string(kept.others) + " numbers were changed by something else, left alone"); }
 
@@ -118,7 +128,8 @@ DWORD WINAPI run(void*) {
             before = text;
             settings = smoke::parse(text);
             log.line(say(settings));
-            work.use(settings.factors());
+            work.use(settings.factors(), settings.dust());
+            log.line(std::to_string(work.numbers()) + " numbers changed");
         }
     }
 }

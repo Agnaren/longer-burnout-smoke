@@ -2,11 +2,11 @@
 
 ![Longer burnout smoke](images/longer-burnout-smoke.webp)
 
-**Burnout smoke that stays longer and is thicker.** Made by **Agnaren**.
+**Burnout smoke and wheel dust that stay longer and are thicker.** Made by **Agnaren**.
 
 In the game most puffs of burnout smoke are gone after half a second to two seconds. With this mod they
-stay 3 times longer, and there are more and bigger ones. It's still the game's own smoke, so it looks and
-moves the way it always did.
+stay 3 times longer, and there are more and bigger ones. The dust behind your wheels on sand and dirt stays
+longer too. It's still the game's own smoke and dust, so they look and move the way they always did.
 
 **[Download the newest version](https://github.com/Agnaren/longer-burnout-smoke/releases/latest)**
 
@@ -14,8 +14,10 @@ moves the way it always did.
 
 - **Longer:** the smoke stays 3 times longer. You can go up to 10 times.
 - **Thicker:** 1.5 times as many puffs, and each one is a quarter bigger. You can go up to 4 times as many.
+- **Dust on sand and dirt:** it stays 2.5 times longer and is 1.25 times thicker, when you drive, slide or spin
+  the wheels. Gravel and dry grass get it too.
 - **Cars and bikes:** both get it, also cars with open wheels.
-- **Change it while you play:** save the settings file, and the smoke follows in a few seconds.
+- **Change it while you play:** save the settings file, and the smoke and dust follow in a few seconds.
 - **No menu, no keys, no script hook.** It works by itself once the game has loaded.
 
 ## What you need
@@ -41,17 +43,23 @@ Open `mods\LongerBurnoutSmoke.ini` in Notepad.
 | `On` | 1 | 1 is on, 0 is the game's own smoke |
 | `Longer` | 3 | How many times longer the smoke stays, from 1 to 10 |
 | `Thicker` | 1.5 | How many times thicker it is, from 1 to 4 |
+| `DustOn` | 1 | 1 is on, 0 is the game's own dust |
+| `DustLonger` | 2.5 | How many times longer the dust stays, from 1 to 10 |
+| `DustThicker` | 1.25 | How many times thicker it is, from 1 to 4 |
 
-More smoke is more work for your graphics card. If the game gets slow in the smoke, lower `Thicker` first,
-then `Longer`.
+More smoke and dust is more work for your graphics card. If the game gets slow, lower `Thicker` or `DustThicker`
+first, then `Longer` or `DustLonger`.
 
 ## Good to know
 
-- Only burnouts change. Drift and skid smoke stays the way it is.
+- Drift and skid smoke on the road stays the way it is. So do the stones, grass, mud and water that wheels
+  throw up.
+- Other cars on sand and dirt get the longer dust too.
 - The game's files aren't touched. The mod changes a few numbers while the game runs, and they are gone when
   you close it.
 - With another version of the game it does nothing.
 - It can't make a single puff less see-through. The smoke gets thicker because more and bigger puffs overlap.
+- Coming from 1.0? Your settings file keeps its numbers and gets the lines for the dust.
 
 **No difference?** [Open an issue](https://github.com/Agnaren/longer-burnout-smoke/issues) and add the file
 `mods\LongerBurnoutSmoke.log`. It says what the mod found.

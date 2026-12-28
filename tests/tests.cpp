@@ -156,6 +156,75 @@ struct Scene {
     }
 };
 
+// Dust the way the game has it: two effects that share an emitter, grains of sand out of the same emitter as some dust,
+// stones, and effects for roads and wet sand that use the same names for their parts.
+struct Dust {
+    unsigned char *backE, *skidE, *stoneE, *roadE, *evoBack, *evoSkid, *evoGrain, *sand, *dirt;
+    Dust(World& w, const Scene& s) {
+        backE = w.emitter({{0, {{4, 4, 4, 0}}}, {1, {{0.5f, 0.5f, 0, 0}}}, {2, {{2, 2.6f, 0, 0}}}}, {{5, s.sizeStandard}});
+        skidE = w.emitter({{2, {{0.8f, 1.8f, 0, 0}}}}, {{0, s.noneStandard}, {1, s.noneStandard}, {5, s.sizeStandard}});
+        stoneE = w.emitter({{0, {{8, 8, 0, 0}}}, {2, {{1, 1, 0, 0}}}}, {{1, s.noneStandard}, {5, s.sizeStandard}});
+        roadE = w.emitter({{0, {{12, 18, 0, 0}}}, {2, {{2, 2, 0, 0}}}}, {{1, s.noneStandard}, {5, s.sizeStandard}});
+        evoBack = w.changing({{0xE00E5025, 0, {{{{3, 3, 0, 0}}, false}, {{{0.5f, 0.5f, 0, 0}}, true}}}});
+        evoSkid = w.changing({{0x9FC4652B, 0, {{{{1.2f, 2.4f, 0, 0}}, false}}}});
+        evoGrain = w.changing({{0xE00E5025, 0, {{{{40, 50, 0, 0}}, false}}}});
+        sand = w.effect("wheel_fric_sand", {{"wheel_fric_sand_dust_back", "wheel_fric_sand_dust_back", backE, evoBack}, {"wheel_fric_stones", "wheel_fric_stone", stoneE}});
+        dirt = w.effect("wheel_fric_dirt_dry_bike", {{"wheel_fric_sand_dust_back", "wheel_fric_sand_dust_back", backE},
+                                                      {"wheel_fric_bike_dust_skid", "wheel_fric_bike_dust_skid", skidE, evoSkid},
+                                                      {"wheel_fric_bike_dust_skid", "wheel_fric_bike_grain_skid", skidE, evoGrain}});
+        w.effect("wheel_fric_generic_hard_dusty", {{"wheel_fric_generic_hard_dusty", "wheel_fric_generic_hard_dusty", roadE}});
+        w.effect("wheel_disp_sand_wet", {{"wheel_disp_sand_dust", "wheel_disp_sand_dust", roadE}});
+        w.effect("wheel_disp_grass_short", {{"wheel_disp_grass_blades", "wheel_disp_grass_blades", stoneE}});
+        w.effect("veh_grd_disturb_dust", {{"veh_grd_disturb_dust", "veh_grd_disturb_dust", roadE}});
+    }
+};
+
+static void testDust() {
+    using smoke::Kind;
+    using smoke::kindOf;
+    for (const char* n : {"wheel_disp_sand", "wheel_disp_sand_open_lrg", "wheel_disp_dirt_dry_bike", "wheel_disp_gravel_dry", "wheel_disp_mud_hard", "wheel_displod_dust_dirt", "wheel_fric_sand", "wheel_fric_dirt_dry_open_lrg", "wheel_fric_grass_dry"})
+        CHECK(kindOf(n) == Kind::dust);
+    for (const char* n : {"wheel_burnout_hard", "wheel_burnout_hard_open_lrg"}) CHECK(kindOf(n) == Kind::burnout);
+    for (const char* n : {"wheel_fric_generic_hard", "wheel_fric_generic_hard_dusty", "wheel_disp_sand_wet", "wheel_fric_mud_soft_uw", "wheel_disp_liquid_water_uw", "wheel_spray_water", "wheel_susp_damage", "veh_grd_disturb_dust", "ped_foot_sand", ""})
+        CHECK(kindOf(n) == Kind::other);
+
+    World w; Scene s(w); Dust d(w, s);
+    const auto before = w.picture();
+    smoke::Smoke m(w.logger());
+    m.setGame(w.base());
+    m.use({3, 1.5f, 1.25f}, {2, 1.5f, 1.25f});
+    CHECK(m.find(false, true) == 3 && m.effects(Kind::burnout) == 1 && m.effects(Kind::dust) == 2);
+    CHECK(near_(w.value(s.smokeE, 2)[0], 6)); // the burnout keeps its own numbers
+    // two effects share this one: changed once
+    CHECK(near_(w.value(d.backE, 2)[0], 4) && near_(w.value(d.backE, 2)[1], 5.2f) && near_(w.value(d.backE, 0)[0], 6) && near_(w.value(d.backE, 0)[2], 12) && near_(w.value(d.backE, 1)[0], 0.75f) && near_(w.value(d.backE, 5)[0], 125));
+    CHECK(near_(w.extra(d.evoBack, 0, 0)[0], 4.5f) && w.extra(d.evoBack, 0, 1)[0] == 0.5f);
+    // the grains share this one: what it says for both stays, what is only for the dust changes
+    CHECK(w.value(d.skidE, 2)[1] == 1.8f && w.value(d.skidE, 5)[0] == 100 && near_(w.extra(d.evoSkid, 0, 0)[1], 4.8f) && w.extra(d.evoGrain, 0, 0)[0] == 40);
+    // stones, roads and wet sand
+    CHECK(w.value(d.stoneE, 2)[0] == 1 && w.value(d.stoneE, 0)[0] == 8 && w.value(d.roadE, 2)[0] == 2 && w.value(d.roadE, 0)[1] == 18 && w.value(d.roadE, 5)[0] == 100);
+    CHECK(w.said("left alone, not dust") && w.said("life shared") && !w.said("generic") && !w.said("grass_short"));
+    const auto once = w.picture();
+    CHECK(m.find(false, true) == 0 && m.keep().others == 0 && w.picture() == once);
+    // each has its own switch
+    m.use({}, {2, 1.5f, 1.25f});
+    CHECK(w.value(s.smokeE, 2)[0] == 2 && near_(w.value(d.backE, 2)[0], 4));
+    m.use({3, 1.5f, 1.25f}, {});
+    CHECK(near_(w.value(s.smokeE, 2)[0], 6) && w.value(d.backE, 2)[0] == 2 && w.value(d.backE, 5)[0] == 100 && w.extra(d.evoSkid, 0, 0)[1] == 2.4f);
+    m.use({3, 1.5f, 1.25f}, {5, 1, 1});
+    CHECK(near_(w.value(d.backE, 2)[0], 10) && w.value(d.backE, 0)[0] == 4);
+    m.use({});
+    CHECK(w.picture() == before);
+    // one of the two goes: the other keeps its dust, and everything still comes back
+    m.use({}, {2, 1, 1});
+    const Addr type = World::get<Addr>(d.sand);
+    World::put<Addr>(d.sand, 0);
+    CHECK(m.keep().gone == 1);
+    World::put<Addr>(d.sand, type);
+    CHECK(m.find(false, true) == 1 && near_(w.value(d.backE, 2)[0], 4));
+    m.use({});
+    CHECK(w.picture() == before);
+}
+
 static void testChange() {
     World w; Scene s(w);
     const auto before = w.picture();
@@ -311,8 +380,13 @@ static void testOtherGame() {
 
 static void testSettings() {
     using smoke::parse;
-    auto s = parse(smoke::kSettingsText);
+    auto s = parse(smoke::settingsText());
     CHECK(s.on && s.longer == 3 && s.thicker == 1.5f);
+    CHECK(s.dustThere && s.dustOn && s.dustLonger == 2.5f && s.dustThicker == 1.25f);
+    s = parse(smoke::kSmokeText); // a file from version 1.0
+    CHECK(!s.dustThere && s.dustOn && s.dustLonger == 2.5f && s.dustThicker == 1.25f);
+    s = parse("DustOn=0\nDustLonger=4\ndustthicker=50\nLonger=2");
+    CHECK(s.dustThere && !s.dustOn && s.dust().same() && s.dustLonger == 4 && s.dustThicker == 4 && s.longer == 2 && s.on && s.thicker == 1.5f);
     s = parse("on = 0\nLONGER=2,5 ; comment\n thicker=99");
     CHECK(!s.on && s.longer == 2.5f && s.thicker == 4);
     s = parse("Longer=abc\nThicker=\nOn\n=\nLonger=nan\nLonger=1e99");
@@ -323,9 +397,9 @@ static void testSettings() {
     std::mt19937 r(7);
     for (int i = 0; i < 20000; ++i) {
         std::string t;
-        for (int n = static_cast<int>(r() % 60); n > 0; --n) t += "onlogerthick=.,;-+e019 \r\n\t[]"[r() % 30];
+        for (int n = static_cast<int>(r() % 60); n > 0; --n) t += "onlogerthick=.,;-+e019 \r\n\t[]dus"[r() % 33];
         const auto x = parse(t);
-        if (!(x.longer >= 1 && x.longer <= 10 && x.thicker >= 1 && x.thicker <= 4)) { CHECK(false); break; }
+        if (!(x.longer >= 1 && x.longer <= 10 && x.thicker >= 1 && x.thicker <= 4 && x.dustLonger >= 1 && x.dustLonger <= 10 && x.dustThicker >= 1 && x.dustThicker <= 4)) { CHECK(false); break; }
     }
 }
 
@@ -333,14 +407,15 @@ static void testSettings() {
 static void testRandom(unsigned seed, int rounds) {
     std::mt19937 r(seed);
     for (int i = 0; i < rounds; ++i) {
-        World w; Scene s(w);
+        World w; Scene s(w); Dust d(w, s);
         const int broken = static_cast<int>(r() % 4);
         // where they are is read before the damage: a broken pointer is for the mod to handle, not for the test
-        unsigned char* const spots[] = {s.burnout, s.smokeE, s.evo, World::get<unsigned char*>(s.burnout + 0x38), World::get<unsigned char*>(s.evo + 0x10)};
+        unsigned char* const spots[] = {s.burnout, s.smokeE, s.evo, World::get<unsigned char*>(s.burnout + 0x38), World::get<unsigned char*>(s.evo + 0x10),
+                                        d.dirt, d.backE, d.evoSkid, World::get<unsigned char*>(d.dirt + 0x38), World::get<unsigned char*>(d.evoSkid + 0x10)};
         for (int b = 0; b < broken; ++b) {
             const size_t sizes[] = {0x80, 0x300, 0x40, 0x10, 0x60};
-            const size_t n = r() % 5;
-            auto* at = spots[n] + (r() % sizes[n] & ~size_t{3});
+            const size_t n = r() % 10;
+            auto* at = spots[n] + (r() % sizes[n % 5] & ~size_t{3});
             const uint32_t values[] = {0, 1, 0xFFFFFFFF, static_cast<uint32_t>(r()), 0x7FC00000};
             World::put<uint32_t>(at, values[r() % 5]);
         }
@@ -348,7 +423,9 @@ static void testRandom(unsigned seed, int rounds) {
         smoke::Smoke m(w.logger());
         m.setGame(w.base());
         for (int step = 0; step < 6; ++step) {
-            m.use({1 + static_cast<float>(r() % 90) / 10, 1 + static_cast<float>(r() % 30) / 10, 1 + static_cast<float>(r() % 15) / 10});
+            const auto any = [&] { return Factors{1 + static_cast<float>(r() % 90) / 10, 1 + static_cast<float>(r() % 30) / 10, 1 + static_cast<float>(r() % 15) / 10}; };
+            const Factors burnout = any();
+            m.use(burnout, any());
             m.find(false, r() % 2);
             m.keep();
         }
@@ -433,18 +510,25 @@ static void testDll(const char* dll) {
     CreateDirectoryA(folder, nullptr);
     const std::string there = std::string(folder) + "\\LongerBurnoutSmoke";
     CHECK(CopyFileA(dll, (there + ".dll").c_str(), TRUE));
-    World w; Scene s(w);
+    World w; Scene s(w); Dust d(w, s);
     const auto before = w.picture();
     const auto until = [&](const std::function<bool()>& done) { for (int i = 0; i < 130; ++i) { if (done()) return true; Sleep(100); } return false; };
     const auto write = [&](const char* text) { FILE* f = nullptr; if (!fopen_s(&f, (there + ".ini").c_str(), "wb") && f) { std::fputs(text, f); std::fclose(f); } };
+    const auto fileText = [&] { std::string t; FILE* f = nullptr; if (!fopen_s(&f, (there + ".ini").c_str(), "rb") && f) { char part[4096]; t.assign(part, std::fread(part, 1, sizeof(part), f)); std::fclose(f); } return t; };
+    // a settings file from version 1.0, with other numbers in it
+    const std::string old = "; mine\r\n[Smoke]\r\nOn=1\r\nLonger=4\r\nThicker=1.5";
+    write(old.c_str());
     const HMODULE h = LoadLibraryA((there + ".dll").c_str());
     CHECK(h != nullptr);
     CHECK(h && GetProcAddress(h, "DllMain") != nullptr);
-    CHECK(until([&] { return near_(w.value(s.smokeE, 2)[0], 6) && near_(w.value(s.smokeE, 5)[0], 125); }));
-    CHECK(GetFileAttributesA((there + ".ini").c_str()) != INVALID_FILE_ATTRIBUTES);
-    write("Longer=5\r\nThicker=1\r\n");
-    CHECK(until([&] { return near_(w.value(s.smokeE, 2)[0], 10) && w.value(s.smokeE, 5)[0] == 100; }));
-    write("On=0\r\n");
+    CHECK(until([&] { return near_(w.value(s.smokeE, 2)[0], 8) && near_(w.value(s.smokeE, 5)[0], 125) && near_(w.value(d.backE, 2)[0], 5) && near_(w.value(d.backE, 5)[0], 112.5f); }));
+    CHECK(fileText() == old + "\r\n" + smoke::kDustText); // it kept its lines and got the ones for the dust
+    write("Longer=5\r\nThicker=1\r\nDustOn=0\r\n");
+    CHECK(until([&] { return near_(w.value(s.smokeE, 2)[0], 10) && w.value(s.smokeE, 5)[0] == 100 && w.value(d.backE, 2)[0] == 2; }));
+    CHECK(fileText().find("[Dust]") == std::string::npos); // never written to while it is being edited
+    write("On=0\r\nDustLonger=3\r\nDustThicker=1\r\n");
+    CHECK(until([&] { return w.value(s.smokeE, 2)[0] == 2 && near_(w.value(d.backE, 2)[0], 6) && w.value(d.backE, 5)[0] == 100; }));
+    write("On=0\r\nDustOn=0\r\n");
     CHECK(until([&] { return w.picture() == before; }));
     // one that the game loads later, into memory that was there already
     auto* lateE = w.emitter({{0, {{10, 20, 80, 0}}}, {2, {{2, 3, 0, 0}}}}, {{1, s.noneStandard}, {5, s.sizeStandard}});
@@ -479,6 +563,7 @@ int main(int argc, char** argv) {
         const auto run = [](const char* what, auto&& test) { std::printf("  %s\n", what); test(); };
         run("settings", testSettings);
         run("change and back", testChange);
+        run("dust", testDust);
         run("effects that go and come back", testReload);
         run("shared emitters", testShared);
         run("anything unexpected", testRefused);
