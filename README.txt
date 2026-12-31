@@ -1,4 +1,4 @@
-LONGER BURNOUT SMOKE 1.1
+LONGER BURNOUT SMOKE 1.2
 by Agnaren
 
 Burnout smoke that stays longer and is thicker, and longer dust behind your

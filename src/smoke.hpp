@@ -35,10 +35,15 @@ inline bool read(Addr at, void* out, size_t size) noexcept {
 }
 template <class T> bool get(Addr at, T& out) noexcept { return read(at, &out, sizeof(T)); }
 
+inline bool plain(const MEMORY_BASIC_INFORMATION& page) noexcept { return page.Protect == PAGE_READWRITE || page.Protect == PAGE_EXECUTE_READWRITE; }
+// Some loaders keep the game's memory in shared blocks and mark what the game hasn't written to lately as read-only. A
+// write there is noticed by the loader, which lets it through.
+inline bool watched(const MEMORY_BASIC_INFORMATION& page) noexcept { return page.Type == MEM_MAPPED && page.Protect == PAGE_READONLY; }
+
 inline bool writable(Addr at, size_t size) noexcept {
     MEMORY_BASIC_INFORMATION page{};
     return VirtualQuery(reinterpret_cast<const void*>(at), &page, sizeof(page)) && page.State == MEM_COMMIT
-        && page.Protect == PAGE_READWRITE && at + size <= reinterpret_cast<Addr>(page.BaseAddress) + page.RegionSize;
+        && (plain(page) || watched(page)) && at + size <= reinterpret_cast<Addr>(page.BaseAddress) + page.RegionSize;
 }
 
 // Puts `after` in place of `before`, in one go, and only if `before` is still there.
@@ -154,7 +159,8 @@ inline bool isGame(Addr base) noexcept {
     if (pe > sizeof(head) - 0x60 || std::memcmp(head + pe, "PE\0\0", 4) != 0) return false;
     std::memcpy(&stamp, head + pe + 8, 4);
     std::memcpy(&size, head + pe + 24 + 56, 4);
-    if (stamp != at::kBuild || size != at::kImageSize) return false;
+    // bigger is fine: some loaders add parts of their own at the end
+    if (stamp != at::kBuild || size < at::kImageSize) return false;
     // the types this looks for: each starts with a pointer into the same program
     for (Addr type : {at::kEffect, at::kPart, at::kEmitter, at::kSetting}) {
         Addr first = 0;
@@ -198,19 +204,30 @@ public:
     size_t numbers() const noexcept { size_t n = 0; for (const auto& e : effects_) n += e.changes.size(); return n; }
     size_t seen() const noexcept { return seen_; }
 
-    // Looks for the burnout and dust effects. `wide`: everywhere, not just where the game usually keeps them. `all`: also in
+    // What the last look went through, in bytes: for the log, when nothing is found.
+    struct Looked { size_t own = 0, shared = 0, skipped = 0; };
+    const Looked& looked() const noexcept { return looked_; }
+
+    // Looks for the burnout and dust effects. `wide`: everywhere and in every kind of memory a loader may give the game, not
+    // just where the game usually keeps them. Once something is found that way, every look is a wide one. `all`: also in
     // memory looked at before. Returns how many new ones it found.
     size_t find(bool wide, bool all) {
         if (!game_ || !buffer_) return 0;
         const Addr type = game_ + at::kEffect;
         size_t added = 0;
         if (all) seen_ = 0;
+        wide = wide || far_;
+        looked_ = {};
         MEMORY_BASIC_INFORMATION page{};
         for (Addr where = wide ? 0x10000 : kUsualFrom; where < (wide ? 0x7FFFFFFF0000 : kUsualTo)
              && VirtualQuery(reinterpret_cast<const void*>(where), &page, sizeof(page));) {
             const Addr base = reinterpret_cast<Addr>(page.BaseAddress);
             const size_t size = page.RegionSize;
-            if (page.State == MEM_COMMIT && page.Type == MEM_PRIVATE && page.Protect == PAGE_READWRITE && size <= 0x40000000 && page.AllocationBase != buffer_) {
+            const bool usual = page.Type == MEM_PRIVATE && page.Protect == PAGE_READWRITE && size <= 0x40000000;
+            const bool looks = page.State == MEM_COMMIT && page.AllocationBase != buffer_ && (usual || (wide && mayHold(page)));
+            if (looks) (page.Type == MEM_PRIVATE ? looked_.own : looked_.shared) += size;
+            else if (page.State == MEM_COMMIT && page.Type != MEM_IMAGE && !(page.Protect & (PAGE_NOACCESS | PAGE_GUARD))) looked_.skipped += size;
+            if (looks) {
                 const auto known = regions_.find(base);
                 if (all || known == regions_.end() || known->second != size) {
                     regions_[base] = size;
@@ -226,6 +243,7 @@ public:
             if (base + size <= where) break;
             where = base + size;
         }
+        if (added && wide) far_ = true;
         return added;
     }
 
@@ -297,7 +315,14 @@ private:
         Kind kind = Kind::other;
     };
 
+    // Not files the game has open, and not memory that is slow to read because it is for the graphics card.
+    static bool mayHold(const MEMORY_BASIC_INFORMATION& page) noexcept {
+        if (page.Type == MEM_IMAGE || page.RegionSize > kMost) return false;
+        return mem::plain(page) || (mem::watched(page) && page.AllocationProtect != PAGE_READONLY);
+    }
+
     static constexpr size_t kChunk = 0x400000;
+    static constexpr size_t kMost = size_t{16} << 30;
     static constexpr Addr kUsualFrom = 0x1000000000, kUsualTo = 0x4000000000;
 
     Log log_;
@@ -305,6 +330,8 @@ private:
     unsigned char* buffer_ = nullptr;
     const char* why_ = "";
     bool nothing_ = false; // the effect looked at last has no part this changes
+    bool far_ = false; // found where only a wide look gets
+    Looked looked_;
     size_t seen_ = 0; // effects of any kind: says whether the game has loaded them
     Factors burnout_, dust_;
     Factors factors_; // of the effect being changed right now
@@ -345,7 +372,8 @@ private:
         e.is = nameAt(e.name);
         e.kind = kindOf(e.is);
         if (e.kind == Kind::other) return 0;
-        for (const auto& known : effects_) if (known.at == where) return 0;
+        // the same one again, or the same memory shown at a second address
+        for (const auto& known : effects_) if (known.at == where || (known.name == e.name && known.parts == e.parts)) return 0;
         if (!change(e, true)) {
             // Not finished loading, or not the way it should be: look again later.
             if (refused_.insert(where).second) log_(e.is + ": not changed, " + why_);

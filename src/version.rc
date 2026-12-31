@@ -1,7 +1,7 @@
 #include <winver.h>
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -13,10 +13,10 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Agnaren"
       VALUE "FileDescription", "Longer burnout smoke"
-      VALUE "FileVersion", "1.1"
+      VALUE "FileVersion", "1.2"
       VALUE "OriginalFilename", "LongerBurnoutSmoke.dll"
       VALUE "ProductName", "Longer burnout smoke"
-      VALUE "ProductVersion", "1.1"
+      VALUE "ProductVersion", "1.2"
     END
   END
   BLOCK "VarFileInfo"

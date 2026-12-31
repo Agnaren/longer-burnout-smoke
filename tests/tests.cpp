@@ -27,7 +27,13 @@ struct World {
     static constexpr size_t kArena = 0x400000;
     std::vector<std::string> log;
 
-    explicit World(Addr where = 0x1900000000, uint32_t stamp = 0x6AF783D4) {
+    // How a loader can keep the game's memory: its own, shared with a second address, or in one block of more than 1 GB.
+    enum class Kept { own, shared, big, card };
+    HANDLE section = nullptr;
+    unsigned char* second = nullptr;
+    static constexpr size_t kBig = 0x48000000;
+
+    explicit World(Addr where = 0x1900000000, uint32_t stamp = 0x6AF783D4, Kept kept = Kept::own, uint32_t imageSize = 0x0B06D000) {
         game = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x0B06D000, MEM_RESERVE, PAGE_READWRITE));
         VirtualAlloc(game, 0x1000, MEM_COMMIT, PAGE_READWRITE);
         VirtualAlloc(game + 0x66D0000, 0x3000, MEM_COMMIT, PAGE_READWRITE);
@@ -35,11 +41,23 @@ struct World {
         put<uint32_t>(game + 0x3C, 0x80);
         std::memcpy(game + 0x80, "PE\0\0", 4);
         put<uint32_t>(game + 0x88, stamp);
-        put<uint32_t>(game + 0x80 + 24 + 56, 0x0B06D000);
+        put<uint32_t>(game + 0x80 + 24 + 56, imageSize);
         for (size_t t : {0x66D0B08, 0x66D1590, 0x66D0CA8, 0x66D0FD0}) put<Addr>(game + t, base() + 0x1234);
-        arena = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(where), kArena, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (kept == Kept::shared) {
+            section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kArena, nullptr);
+            arena = static_cast<unsigned char*>(MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, kArena, reinterpret_cast<void*>(where)));
+            second = static_cast<unsigned char*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, kArena));
+        } else {
+            arena = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(where), kept == Kept::big ? kBig : kArena, MEM_RESERVE | MEM_COMMIT,
+                                                             PAGE_READWRITE | (kept == Kept::card ? PAGE_WRITECOMBINE : 0)));
+        }
+        if (!arena) { std::printf("no memory for the test\n"); std::exit(2); }
     }
-    ~World() { VirtualFree(game, 0, MEM_RELEASE); if (arena) VirtualFree(arena, 0, MEM_RELEASE); }
+    ~World() {
+        VirtualFree(game, 0, MEM_RELEASE);
+        if (section) { UnmapViewOfFile(arena); UnmapViewOfFile(second); CloseHandle(section); }
+        else VirtualFree(arena, 0, MEM_RELEASE);
+    }
 
     Addr base() const { return reinterpret_cast<Addr>(game); }
     template <class T> static void put(void* at, T v) { std::memcpy(at, &v, sizeof(T)); }
@@ -378,6 +396,90 @@ static void testOtherGame() {
     CHECK(m.find(false, true) == 0 && m.find(true, true) == 1 && near_(far_.value(f.smokeE, 2)[0], 6));
 }
 
+// A loader that marks memory read-only to notice what gets written, and lets the write through when it does.
+static unsigned char* g_watched = nullptr;
+static int g_noticed = 0;
+static LONG CALLBACK notice(EXCEPTION_POINTERS* e) {
+    const auto& r = *e->ExceptionRecord;
+    if (r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.ExceptionInformation[0] != 1 || !g_watched) return EXCEPTION_CONTINUE_SEARCH;
+    auto* at = reinterpret_cast<unsigned char*>(r.ExceptionInformation[1]);
+    if (at < g_watched || at >= g_watched + World::kArena) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD old = 0;
+    VirtualProtect(at, 1, PAGE_READWRITE, &old);
+    ++g_noticed;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void watch(World& w) {
+    g_watched = w.arena;
+    DWORD old = 0;
+    VirtualProtect(w.arena, World::kArena, PAGE_READONLY, &old);
+}
+
+static void testLoaders() {
+    using Kept = World::Kept;
+    const auto normal = [](World& w, Scene& s, Dust& d, bool on) {
+        return near_(w.value(s.smokeE, 2)[0], on ? 6.0f : 2.0f) && near_(w.value(d.backE, 2)[0], on ? 4.0f : 2.0f) && near_(w.extra(d.evoSkid, 0, 0)[1], on ? 4.8f : 2.4f);
+    };
+    for (const Addr where : {Addr{0x1900000000}, Addr{0x300000000}}) { // shared memory, also lower than usual
+        World w(where, 0x6AF783D4, Kept::shared); Scene s(w); Dust d(w, s);
+        const auto before = w.picture();
+        smoke::Smoke m(w.logger());
+        m.setGame(w.base()); m.use({3, 1.5f, 1.25f}, {2, 1.5f, 1.25f});
+        CHECK(m.find(false, true) == 0);
+        CHECK(m.find(true, true) == 3 && normal(w, s, d, true)); // once each, though all of it is there twice
+        CHECK(m.looked().shared >= 2 * World::kArena);
+        CHECK(m.keep().others == 0);
+        // one that comes later is found without being told to look everywhere
+        auto* lateE = w.emitter({{2, {{2, 3, 0, 0}}}}, {{0, s.noneStandard}, {1, s.noneStandard}, {5, s.sizeStandard}});
+        w.effect("wheel_burnout_hard_open", {{"wheel_burnout_smoke_open", "smoke_tyre", lateE}});
+        CHECK(m.find(false, true) == 1 && near_(w.value(lateE, 2)[0], 6));
+        m.use({});
+        CHECK(normal(w, s, d, false) && w.value(lateE, 2)[0] == 2 && std::memcmp(before.data() + 0x1000, w.arena + 0x1000, 0x1000) == 0);
+    }
+    { // the same, and read-only until something writes to it
+        void* h = AddVectoredExceptionHandler(1, notice);
+        World w(0x1900000000, 0x6AF783D4, Kept::shared); Scene s(w); Dust d(w, s);
+        const auto before = w.picture();
+        watch(w);
+        smoke::Smoke m(w.logger());
+        m.setGame(w.base()); m.use({3, 1.5f, 1.25f}, {2, 1.5f, 1.25f});
+        CHECK(m.find(true, true) == 3 && g_noticed > 0 && normal(w, s, d, true) && !w.said(", 1 not"));
+        watch(w);
+        CHECK(m.keep().others == 0);
+        m.use({});
+        CHECK(w.picture() == before);
+        // nobody lets the write through: nothing changes and nothing crashes
+        g_watched = nullptr;
+        DWORD old = 0;
+        VirtualProtect(w.arena, World::kArena, PAGE_READONLY, &old);
+        m.use({3, 1.5f, 1.25f}, {2, 1.5f, 1.25f});
+        CHECK(w.picture() == before && m.numbers() == 0);
+        RemoveVectoredExceptionHandler(h);
+    }
+    { // one block of more than 1 GB
+        World w(0x1900000000, 0x6AF783D4, Kept::big); Scene s(w); Dust d(w, s);
+        smoke::Smoke m(w.logger());
+        m.setGame(w.base()); m.use({3, 1.5f, 1.25f}, {2, 1.5f, 1.25f});
+        CHECK(m.find(false, true) == 0 && m.find(true, true) == 3 && normal(w, s, d, true));
+        m.use({});
+        CHECK(normal(w, s, d, false));
+    }
+    { // the graphics card's memory is left out, and that is said
+        World w(0x1900000000, 0x6AF783D4, Kept::card); Scene s(w);
+        smoke::Smoke m(w.logger());
+        m.setGame(w.base()); m.use({3, 1, 1});
+        CHECK(m.find(true, true) == 0 && m.looked().skipped >= World::kArena);
+    }
+    { // the game's program with parts added at the end, and one that is too small to be it
+        World w(0x1900000000, 0x6AF783D4, Kept::own, 0x0B0F0000); Scene s(w);
+        CHECK(smoke::findGame() == w.base());
+        smoke::Smoke m(w.logger());
+        m.setGame(smoke::findGame()); m.use({3, 1, 1});
+        CHECK(m.find(false, true) == 1 && near_(w.value(s.smokeE, 2)[0], 6));
+    }
+    { World w(0x1900000000, 0x6AF783D4, Kept::own, 0x0B06C000); CHECK(smoke::findGame() == 0); }
+}
+
 static void testSettings() {
     using smoke::parse;
     auto s = parse(smoke::settingsText());
@@ -503,16 +605,18 @@ static void testBlend(const char* exe) {
 }
 
 // ---- the finished .dll ---------------------------------------------------------------------------------------------
-static void testDll(const char* dll) {
+// `like`: the finished .dll with a loader that keeps the game's memory shared and watched, and adds to its program.
+static void testDll(const char* dll, bool like = false) {
     char folder[MAX_PATH], temp[MAX_PATH];
     GetTempPathA(MAX_PATH, temp);
-    std::snprintf(folder, sizeof(folder), "%slbs_test_%lu", temp, GetCurrentProcessId());
+    std::snprintf(folder, sizeof(folder), like ? "%slbs_test_like_%lu" : "%slbs_test_%lu", temp, GetCurrentProcessId());
     CreateDirectoryA(folder, nullptr);
     const std::string there = std::string(folder) + "\\LongerBurnoutSmoke";
     CHECK(CopyFileA(dll, (there + ".dll").c_str(), TRUE));
-    World w; Scene s(w); Dust d(w, s);
+    World w(0x1900000000, 0x6AF783D4, like ? World::Kept::shared : World::Kept::own, like ? 0x0B0F0000 : 0x0B06D000); Scene s(w); Dust d(w, s);
     const auto before = w.picture();
-    const auto until = [&](const std::function<bool()>& done) { for (int i = 0; i < 130; ++i) { if (done()) return true; Sleep(100); } return false; };
+    if (like) { AddVectoredExceptionHandler(1, notice); watch(w); }
+    const auto until = [&](const std::function<bool()>& done) { for (int i = 0; i < (like ? 600 : 130); ++i) { if (done()) return true; Sleep(100); } return false; };
     const auto write = [&](const char* text) { FILE* f = nullptr; if (!fopen_s(&f, (there + ".ini").c_str(), "wb") && f) { std::fputs(text, f); std::fclose(f); } };
     const auto fileText = [&] { std::string t; FILE* f = nullptr; if (!fopen_s(&f, (there + ".ini").c_str(), "rb") && f) { char part[4096]; t.assign(part, std::fread(part, 1, sizeof(part), f)); std::fclose(f); } return t; };
     // a settings file from version 1.0, with other numbers in it
@@ -558,6 +662,7 @@ static void testDll(const char* dll) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 3 && !std::strcmp(argv[1], "--dll")) testDll(argv[2]);
+    if (argc == 3 && !std::strcmp(argv[1], "--dll-like")) testDll(argv[2], true);
     if (argc == 3 && !std::strcmp(argv[1], "--blend")) testBlend(argv[2]);
     else {
         const auto run = [](const char* what, auto&& test) { std::printf("  %s\n", what); test(); };
@@ -568,6 +673,7 @@ int main(int argc, char** argv) {
         run("shared emitters", testShared);
         run("anything unexpected", testRefused);
         run("another game version", testOtherGame);
+        run("other loaders", testLoaders);
         run("random damage", [] { for (unsigned seed = 1; seed <= 4; ++seed) testRandom(seed, 60); });
     }
     std::printf("%d checks passed, %d failed\n", g_ok, g_bad);

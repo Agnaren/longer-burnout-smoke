@@ -67,7 +67,7 @@ std::string say(const smoke::Settings& s) {
 DWORD WINAPI run(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     LogFile log(nextToMe(L".log"));
-    log.line("Longer burnout smoke 1.1 by Agnaren");
+    log.line("Longer burnout smoke 1.2 by Agnaren");
 
     const std::wstring file = nextToMe(L".ini");
     std::string text, before;
@@ -104,12 +104,17 @@ DWORD WINAPI run(void*) {
             // times, because the game may still be loading the rest of it. Then once a minute in memory that is new,
             // and every ten minutes in all of it. If the game takes its effects away, from the start.
             const bool all = lost || again > 0 || looks % 10 == 0;
-            const bool wide = lost && quiet >= 12 && quiet % 6 == 0;
+            const bool wide = lost && quiet >= 8 && quiet % 4 == 0;
             const size_t added = work.find(wide, all);
             const ULONGLONG took = GetTickCount64() - now;
             ++looks;
             if (added || looks == 1 || wide)
                 log.line("Looked at " + std::to_string(work.seen()) + " effects in " + std::to_string(took) + " ms: " + std::to_string(work.effects(smoke::Kind::burnout)) + " for burnouts, " + std::to_string(work.effects(smoke::Kind::dust)) + " for dust, " + std::to_string(work.numbers()) + " numbers changed");
+            if (wide && !work.effects()) {
+                const auto& in = work.looked();
+                const auto mb = [](size_t bytes) { return std::to_string(bytes >> 20) + " MB"; };
+                log.line("Looked through " + mb(in.own) + " of the game's own memory and " + mb(in.shared) + " of shared memory, left out " + mb(in.skipped));
+            }
             if (added) again = 3;
             else if (again > 0) --again;
             if (work.effects()) { lost = false; quiet = 0; }
